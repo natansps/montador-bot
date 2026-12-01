@@ -1395,21 +1395,23 @@ PrioritySioWindow < MainWindow
   -- If a Gran Sio cast gets no confirmation, it is treated as rejected
   -- (still on cooldown) and only retried after granRetry, so Sio keeps
   -- working in the meantime.
+  -- Speed: when the group cooldown answers one of our own casts, it is
+  -- counted from the moment we cast (not from when the answer arrives), so
+  -- the next Sio goes out without losing the ping round trip. If it still
+  -- arrives early, the server says "exhausted" and we retry right away.
   -- =============================
 
+  local CAST_MARGIN      = 30 -- safety margin added to the group cooldown of our own casts (ms)
+  local EXHAUST_RETRY    = 50 -- retry delay after an "exhausted" answer (ms)
+
   local castLock         = 0 -- short lock after any cast
-  local groupCdEnd       = 0 -- healing group cooldown end (from server)
+  local lastCastAt       = 0 -- time of our last cast still waiting for the server (0 = none)
+  local groupCdEnd       = 0 -- healing group cooldown end
   local granCdEnd        = 0 -- Gran Sio cooldown end (from server)
   local granRetryAt      = 0 -- next Gran Sio attempt after a rejected cast
   local granPendingSince = 0 -- time of an unconfirmed Gran Sio cast (0 = none)
 
   local cdModule = modules.game_cooldown
-
-  local function clientGroupCd()
-    return cdModule ~= nil
-      and type(cdModule.isGroupCooldownIconActive) == "function"
-      and cdModule.isGroupCooldownIconActive(cfg.spells.healGroupId)
-  end
 
   local function clientGranCd()
     return cfg.spells.granId ~= nil
@@ -1425,7 +1427,15 @@ PrioritySioWindow < MainWindow
 
   onGroupSpellCooldown(function(groupId, duration)
     if groupId ~= cfg.spells.healGroupId then return end
-    groupCdEnd = now + duration
+    if lastCastAt > 0 and now - lastCastAt <= cfg.spells.confirmDelay then
+      -- Answer to our own cast: the server started the cooldown when the cast
+      -- arrived, so counting from our cast time removes the ping delay.
+      groupCdEnd = lastCastAt + duration + CAST_MARGIN
+    else
+      -- Heal cast by something else (HealBot, by hand, etc.)
+      groupCdEnd = now + duration
+    end
+    lastCastAt = 0
 
     -- Group cooldown right after our Gran Sio = the cast went through.
     -- Used only while the Gran Sio ID is still unknown.
@@ -1448,8 +1458,17 @@ PrioritySioWindow < MainWindow
   end)
 
   local function groupReady()
-    return now >= castLock and now >= groupCdEnd and not clientGroupCd()
+    return now >= castLock and now >= groupCdEnd
   end
+
+  -- Cast arrived a bit early: the server answers "exhausted" and starts no
+  -- cooldown, so unlock and try again right away.
+  onTextMessage(function(mode, text)
+    if lastCastAt == 0 or now - lastCastAt > cfg.spells.pendingDelay then return end
+    if not text:lower():find("exhausted", 1, true) then return end
+    lastCastAt = 0
+    castLock = now + EXHAUST_RETRY
+  end)
 
   local function granCooldownReady()
     return now >= granCdEnd and now >= granRetryAt
@@ -1469,6 +1488,7 @@ PrioritySioWindow < MainWindow
     if isSelf(name) then return end -- never sio yourself
     say(spell .. ' "' .. name .. '"')
     castLock = now + cfg.spells.pendingDelay
+    lastCastAt = now
     if isGran then
       granPendingSince = now
     end
@@ -2188,7 +2208,7 @@ Panel
     end
   end
 
-  macro(100, function()
+  macro(50, function()
     checkGranRejected()
 
     local party, guild = cfg.enabled, storage.guildSioEnabled
